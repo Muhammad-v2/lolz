@@ -1,7 +1,11 @@
+"""
+Фоновый цикл: поиск → покупка → сброс старых сессий → новая сессия → чистка → смена почты → продажа.
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import db
 from lolz_client import LolzClient, LolzError
@@ -25,10 +29,24 @@ class Worker:
         self.send_log = send_log
         self.lolz = LolzClient()
         self._running = False
+        self._skip_items: dict[int, float] = {}
 
     async def stop(self):
         self._running = False
         await self.lolz.close()
+
+    def _mark_skip(self, item_id: int, seconds: int = 600):
+        self._skip_items[item_id] = time.monotonic() + seconds
+
+    def _is_skipped(self, item_id: int) -> bool:
+        now = time.monotonic()
+        exp = self._skip_items.get(item_id)
+        if exp is None:
+            return False
+        if now >= exp:
+            self._skip_items.pop(item_id, None)
+            return False
+        return True
 
     async def run_forever(self):
         self._running = True
@@ -43,7 +61,7 @@ class Worker:
                 interval = int(await db.get_setting("search_interval_sec"))
             except Exception:
                 interval = 60
-            await asyncio.sleep(max(15, interval))
+            await asyncio.sleep(max(3, interval))
 
     async def _tick(self):
         remaining = await db.get_queue()
@@ -56,21 +74,33 @@ class Worker:
         session_age_value = int(await db.get_setting("session_age_value"))
         session_age_period = await db.get_setting("session_age_period")
 
-        items = await self.lolz.search_telegram_accounts(
-            price_min,
-            price_max,
-            spam=spam,
-            password=password,
-            session_age_value=session_age_value,
-            session_age_period=session_age_period,
+        items = await asyncio.wait_for(
+            self.lolz.search_telegram_accounts(
+                price_min,
+                price_max,
+                spam=spam,
+                password=password,
+                session_age_value=session_age_value,
+                session_age_period=session_age_period,
+            ),
+            timeout=25,
         )
         if not items:
             return
-        for item in items[:5]:
+
+        now = time.monotonic()
+        self._skip_items = {k: v for k, v in self._skip_items.items() if v > now}
+
+        for item in items[:20]:
+            if await db.get_queue() <= 0:
+                return
             item_id = item.get("item_id") or item.get("itemId") or item.get("id")
             if item_id is None:
                 continue
             item_id = int(item_id)
+            if self._is_skipped(item_id):
+                continue
+
             price = float(item.get("price", price_max))
             try:
                 await self._buy_and_process(item_id, price, item)
@@ -78,8 +108,12 @@ class Worker:
             except LolzError as e:
                 msg = str(e)
                 low = msg.lower()
+                self._mark_skip(item_id, 600)
                 if "продан" in low or "sold" in low or "already" in low or "недоступен" in low:
                     await self.send_log(f"ℹ️ Лот #{item_id} уже купили раньше нас, пробую следующий")
+                    continue
+                if "403" in low or "нет прав" in low or "облачный пароль" in low:
+                    await self.send_log(f"⏭ Лот #{item_id} недоступен ({msg[:120]}), пробую следующий")
                     continue
                 log.exception("Ошибка обработки лота %s", item_id)
                 try:
@@ -87,8 +121,9 @@ class Worker:
                 except Exception:
                     pass
                 await self.send_log(f"❌ Ошибка обработки аккаунта #{item_id}: {msg}")
-                return
+                continue
             except Exception as e:
+                self._mark_skip(item_id, 600)
                 log.exception("Ошибка обработки лота %s", item_id)
                 err_text = self._describe_pipeline_error(e)
                 try:
@@ -96,7 +131,7 @@ class Worker:
                 except Exception:
                     pass
                 await self.send_log(f"❌ Ошибка обработки аккаунта #{item_id}: {err_text}")
-                return
+                continue
 
     @staticmethod
     def _describe_pipeline_error(e: Exception) -> str:
