@@ -112,13 +112,21 @@ async def cmd_cancel(message: Message, state: FSMContext):
 
 @dp.message(F.text == "📊 Статус")
 async def cmd_status(message: Message):
-    s = await db.get_settings()
-    enabled = await db.is_enabled()
-    queue = await db.get_queue()
-    spent = await db.get_today_spent()
-    count = await db.get_today_count()
-    rev = await db.get_revenue_stats()
-    recent = await db.recent_purchases(5)
+    try:
+        s = await db.get_settings()
+        enabled = await db.is_enabled()
+        queue = await db.get_queue()
+        spent = await db.get_today_spent()
+        count = await db.get_today_count()
+        rev = await db.get_revenue_stats()
+        recent = await db.recent_purchases(5)
+    except Exception as e:
+        log.exception("Ошибка получения статуса")
+        await message.answer(
+            f"❌ Ошибка при чтении статистики из БД: {type(e).__name__}: {e}",
+            reply_markup=MAIN_MENU,
+        )
+        return
 
     try:
         balance = await _get_lolz_client().get_balance()
