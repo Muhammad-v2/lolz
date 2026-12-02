@@ -235,6 +235,19 @@ class Worker:
                 telegram_user_id=str(data.get("telegram_id") or data.get("telegramId") or ""),
             )
 
+            # ВАЖНО: отключаем купленную сессию от сети ПРЯМО СЕЙЧАС, а не
+            # держим её подключённой параллельно с новой все следующие
+            # минуты (чистка/спам-блок/email/продажа). Две одновременно
+            # живые сессии одного аккаунта Telegram расценивает как
+            # подозрительную активность ("likely misusing the session") и
+            # сам убивает свежесозданную сессию — именно это вызывало
+            # AuthKeyUnregistered сразу после успешного входа.
+            # Переподключимся к ней только в самом конце, чтобы выйти.
+            try:
+                await asyncio.wait_for(bought_client.disconnect(), timeout=5)
+            except Exception as e:
+                log.warning("Не удалось отключить bought_client перед чисткой: %s", e)
+
             await self.send_log(f"🧹 #{item_id}: чищу чаты и контакты...")
             cleanup_report = await cleanup_account(new_client)
             await db.update_purchase_status(item_id, "cleaned")
@@ -304,6 +317,9 @@ class Worker:
 
             await self.send_log(f"🚪 #{item_id}: завершаю купленную сессию...")
             try:
+                # bought_client был отключён от сети ещё перед чисткой —
+                # переподключаемся на пару секунд только чтобы выйти.
+                await asyncio.wait_for(bought_client.connect(), timeout=15)
                 logout_ok, logout_info = await terminate_this_session(bought_client)
                 if not logout_ok:
                     await self.send_log(f"⚠️ #{item_id}: не удалось завершить купленную сессию ({logout_info})")
