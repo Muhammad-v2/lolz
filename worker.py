@@ -1,6 +1,3 @@
-"""
-Фоновый цикл: поиск → покупка → сброс старых сессий → новая сессия → чистка → смена почты → продажа.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +9,6 @@ from lolz_client import LolzClient, LolzError
 from email_login import try_attach_email
 from telethon_actions import (
     AccountPipelineError,
-    check_spam_block,
     cleanup_account,
     connect_from_hex_dc,
     create_new_session,
@@ -48,9 +44,40 @@ class Worker:
             return False
         return True
 
+    async def sync_sales(self):
+        listed = await db.list_listed_purchases(limit=200)
+        if not listed:
+            return
+        sold_cnt = 0
+        deleted_cnt = 0
+        for p in listed:
+            sell_id = p["sell_item_id"] or p["item_id"]
+            if not sell_id:
+                continue
+            state, actual_price = await self.lolz.get_sell_item_state(int(sell_id))
+            if state == "sold":
+                await db.mark_sold(p["item_id"], sell_price=actual_price)
+                sold_cnt += 1
+            elif state == "deleted":
+                await db.mark_deleted(p["item_id"])
+                deleted_cnt += 1
+            await asyncio.sleep(0.4)
+        if sold_cnt or deleted_cnt:
+            await self.send_log(
+                f"📊 Автопроверка продаж: продано {sold_cnt} шт., удалено в убыток {deleted_cnt} шт."
+            )
+
     async def run_forever(self):
         self._running = True
+        last_sales_sync = 0.0
         while self._running:
+            now = time.monotonic()
+            if (now - last_sales_sync) >= 3600:
+                last_sales_sync = now
+                try:
+                    await self.sync_sales()
+                except Exception as e:
+                    log.warning("Ошибка автопроверки продаж: %s", e)
             try:
                 if await db.is_enabled():
                     await self._tick()
@@ -235,14 +262,6 @@ class Worker:
                 telegram_user_id=str(data.get("telegram_id") or data.get("telegramId") or ""),
             )
 
-            # ВАЖНО: отключаем купленную сессию от сети ПРЯМО СЕЙЧАС, а не
-            # держим её подключённой параллельно с новой все следующие
-            # минуты (чистка/спам-блок/email/продажа). Две одновременно
-            # живые сессии одного аккаунта Telegram расценивает как
-            # подозрительную активность ("likely misusing the session") и
-            # сам убивает свежесозданную сессию — именно это вызывало
-            # AuthKeyUnregistered сразу после успешного входа.
-            # Переподключимся к ней только в самом конце, чтобы выйти.
             try:
                 await asyncio.wait_for(bought_client.disconnect(), timeout=5)
             except Exception as e:
@@ -264,14 +283,6 @@ class Worker:
                     await self.send_log(f"ℹ️ #{item_id}: почта не изменена ({email_info})")
             except Exception as e:
                 await self.send_log(f"⚠️ #{item_id}: ошибка смены почты ({e})")
-
-            check_spam = (await db.get_setting("check_spam_block")) != "0"
-            if check_spam:
-                await self.send_log(f"🔍 #{item_id}: проверяю спам-блок...")
-                spam_status = await check_spam_block(new_client)
-                await db.set_purchase_extra(item_id, spam_status=spam_status)
-            else:
-                spam_status = "unknown"
 
             sell_price = float(await db.get_setting("sell_price"))
             title_tpl = await db.get_setting("title_template")
@@ -317,8 +328,6 @@ class Worker:
 
             await self.send_log(f"🚪 #{item_id}: завершаю купленную сессию...")
             try:
-                # bought_client был отключён от сети ещё перед чисткой —
-                # переподключаемся на пару секунд только чтобы выйти.
                 await asyncio.wait_for(bought_client.connect(), timeout=15)
                 logout_ok, logout_info = await terminate_this_session(bought_client)
                 if not logout_ok:
@@ -344,7 +353,7 @@ class Worker:
                 hex_key=hex_key,
                 dc_id=dc_id,
                 telegram_user_id=str(data.get("telegram_id") or data.get("telegramId") or ""),
-                spam_status=spam_status,
+                spam_status="unknown",
             )
             await self.send_log(
                 f"💰 Аккаунт #{item_id} выставлен на продажу за {sell_price}₽:\n{title}"
