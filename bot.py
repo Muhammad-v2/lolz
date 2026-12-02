@@ -56,7 +56,6 @@ FILTERS_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🚫 Спам-блок"), KeyboardButton(text="🔒 Пароль")],
         [KeyboardButton(text="⏳ Возраст сессии")],
-        [KeyboardButton(text="🔍 Проверка через SpamBot")],
         [KeyboardButton(text="⬅️ Назад в меню")],
     ],
     resize_keyboard=True,
@@ -118,6 +117,7 @@ async def cmd_status(message: Message):
     queue = await db.get_queue()
     spent = await db.get_today_spent()
     count = await db.get_today_count()
+    rev = await db.get_revenue_stats()
     recent = await db.recent_purchases(5)
 
     try:
@@ -130,9 +130,22 @@ async def cmd_status(message: Message):
         f"Состояние: {'▶️ Работает' if enabled else '⏸ На паузе'}",
         f"Баланс Lolz: {bal_str}",
         f"В очереди на покупку: {queue} шт.",
-        f"Куплено сегодня: {count} шт. на {spent:.2f}₽",
-        f"Цена покупки: {s['buy_min_price']}–{s['buy_max_price']}₽",
-        f"Цена продажи: {s['sell_price']}₽",
+        "",
+        "📅 За сегодня (UTC+5):",
+        f"• Куплено: {count} шт. на {spent:.2f}₽",
+        f"• Продано: {rev['today_sold_count']} шт. на {rev['today_sold_net']:.2f}₽ (чистыми -3%)",
+        f"• Удалено в убыток: {rev['today_deleted_count']} шт. (-{rev['today_deleted_loss']:.2f}₽)",
+        f"• Прибыль по проданным сегодня: {rev['today_net_profit']:+.2f}₽",
+        "",
+        "💰 Всего за всё время (от лотов бота):",
+        f"• Продано: {rev['total_sold_count']} шт.",
+        f"• Получено (-3%): {rev['total_sold_net']:.2f}₽ (грязными {rev['total_sold_gross']:.2f}₽)",
+        f"• Потрачено на проданные: {rev['total_sold_buy_cost']:.2f}₽",
+        f"• Удалено в убыток: {rev['total_deleted_count']} шт. (-{rev['total_deleted_loss']:.2f}₽)",
+        f"• Чистая прибыль бота: {rev['total_net_profit']:+.2f}₽",
+        f"• Сейчас на продаже: {rev['listed_count']} шт. (вложено {rev['listed_buy_cost']:.2f}₽)",
+        "",
+        f"Цена покупки: {s['buy_min_price']}–{s['buy_max_price']}₽ | Продажи: {s['sell_price']}₽",
         f"Интервал поиска: {s['search_interval_sec']} сек",
         "",
         "Последние покупки:",
@@ -279,24 +292,11 @@ async def open_filters(message: Message, state: FSMContext):
     sess_v = await db.get_setting("session_age_value")
     sess_p = await db.get_setting("session_age_period")
     await message.answer(
-        "Текущие фильтры поиска:\n"
+        "Текущие фильтры поиска (при покупке):\n"
         f"🚫 Спам-блок: {YES_NO_LABEL.get(spam, spam)}\n"
         f"🔒 Пароль: {YES_NO_LABEL.get(password, password)}\n"
-        f"⏳ Возраст сессии: больше {sess_v} {sess_p}\n"
-        f"🔍 Проверка через SpamBot: {'включена (дольше, точнее)' if (await db.get_setting('check_spam_block')) != '0' else 'выключена (быстрее)'}\n\n"
+        f"⏳ Возраст сессии: больше {sess_v} {sess_p}\n\n"
         "Выбери, что изменить:",
-        reply_markup=FILTERS_MENU,
-    )
-
-
-@dp.message(F.text == "🔍 Проверка через SpamBot")
-async def toggle_spam_check(message: Message):
-    current = (await db.get_setting("check_spam_block")) != "0"
-    new_value = "0" if current else "1"
-    await db.set_setting("check_spam_block", new_value)
-    label = "включена" if new_value == "1" else "выключена"
-    await message.answer(
-        f"Проверка спам-блока через @SpamBot теперь {label}.",
         reply_markup=FILTERS_MENU,
     )
 
@@ -369,13 +369,6 @@ async def set_session_age(message: Message, state: FSMContext):
     await message.answer(f"Возраст сессии: {parts[0]} {parts[1]} ✅", reply_markup=FILTERS_MENU)
 
 
-SPAM_LABEL = {
-    "free": "🟢 чистый",
-    "limited": "🔴 спам-блок",
-    "unknown": "⚪️ не проверено",
-}
-
-
 def _items_list_keyboard(purchases, prefix: str) -> InlineKeyboardMarkup:
     rows = []
     for p in purchases[:20]:
@@ -396,7 +389,7 @@ async def list_listed_items(message: Message, state: FSMContext):
         await message.answer("Сейчас нет товаров на продаже.", reply_markup=MAIN_MENU)
         return
     lines = ["Товары на продаже:\n"]
-    for i, p in enumerate(purchases, start=1):
+    for i, p in enumerate(purchases[:20], start=1):
         lines.append(f"{i}. #{p['item_id']} — {p['sell_price'] or '—'}₽ ({p['phone'] or '—'})")
     await message.answer("\n".join(lines), reply_markup=_items_list_keyboard(purchases, "item"))
 
@@ -406,15 +399,14 @@ async def list_sold_items(message: Message, state: FSMContext):
     await state.clear()
     purchases = await db.list_sold_purchases()
     if not purchases:
-        await message.answer(
-            "Проданных товаров пока нет (статус 'sold' ставится вручную).",
-            reply_markup=MAIN_MENU,
-        )
+        await message.answer("Проданных товаров пока нет.", reply_markup=MAIN_MENU)
         return
     lines = ["Проданные товары:\n"]
-    for i, p in enumerate(purchases, start=1):
+    for i, p in enumerate(purchases[:20], start=1):
+        sell_p = float(p["sell_price"] or 0)
+        net_p = sell_p * 0.97
         lines.append(
-            f"{i}. #{p['item_id']} — куплен за {p['price']}₽, продан за {p['sell_price'] or '—'}₽"
+            f"{i}. #{p['item_id']} — куплен {p['price']}₽, продан {sell_p:.2f}₽ (чистыми {net_p:.2f}₽)"
         )
     await message.answer(
         "\n".join(lines),
@@ -430,7 +422,7 @@ async def list_problem_items(message: Message, state: FSMContext):
         await message.answer("Проблемных аккаунтов нет 👍", reply_markup=MAIN_MENU)
         return
     lines = ["Аккаунты с доступом, но без выставления на продажу:\n"]
-    for i, p in enumerate(purchases, start=1):
+    for i, p in enumerate(purchases[:20], start=1):
         lines.append(f"{i}. #{p['item_id']} — статус: {p['status']}")
     await message.answer(
         "\n".join(lines),
@@ -446,7 +438,6 @@ async def show_item_card(callback: CallbackQuery):
         await callback.answer("Не найдено", show_alert=True)
         return
 
-    spam_label = SPAM_LABEL.get(p["spam_status"] or "unknown", "⚪️ не проверено")
     hex_key = p["hex_key"] or "—"
     hex_short = (hex_key[:20] + "…") if len(hex_key) > 20 else hex_key
 
@@ -454,8 +445,7 @@ async def show_item_card(callback: CallbackQuery):
         f"📱 Аккаунт #{item_id}\n\n"
         f"Телефон: {p['phone'] or '—'}\n"
         f"User ID: {p['telegram_user_id'] or '—'}\n"
-        f"Страна: {p['country'] or '—'} ({p['country_code'] or '—'})\n"
-        f"Спам-блок: {spam_label}\n\n"
+        f"Страна: {p['country'] or '—'} ({p['country_code'] or '—'})\n\n"
         f"Куплен за: {p['price']}₽\n"
         f"Продаётся за: {p['sell_price'] or '—'}₽\n"
         f"Статус: {p['status']}\n\n"
@@ -469,7 +459,7 @@ async def show_item_card(callback: CallbackQuery):
     if p["status"] == "listed":
         buttons.append([InlineKeyboardButton(text="✏️ Изменить цену", callback_data=f"editprice:{item_id}")])
         buttons.append([InlineKeyboardButton(text="✅ Пометить проданным", callback_data=f"marksold:{item_id}")])
-    elif p["hex_key"] and p["status"] not in ("sold",):
+    elif p["hex_key"] and p["status"] not in ("sold", "deleted"):
         buttons.append([InlineKeyboardButton(text="🔁 Повторить выставление", callback_data=f"relist:{item_id}")])
     buttons.append([InlineKeyboardButton(text="📋 Полный HEX (в личку)", callback_data=f"fullhex:{item_id}")])
 
