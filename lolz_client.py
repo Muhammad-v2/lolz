@@ -89,7 +89,9 @@ class LolzClient:
         self._market = AsyncLZTMarket(token, locale="ru-RU")
 
     async def close(self):
-        await self._market.aclose()
+        result = self._market.close()
+        if asyncio.iscoroutine(result):
+            await result
 
     async def search_telegram_accounts(
         self,
