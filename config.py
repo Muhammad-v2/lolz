@@ -41,7 +41,7 @@ ALLOWED_ORIGINS = [
 ]
 
 DEFAULTS = {
-    "check_spam_block": 1,
+    "check_spam_block": 0,
     "buy_min_price": 5,
     "buy_max_price": 7,
     "sell_price": 11,
