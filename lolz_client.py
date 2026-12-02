@@ -247,6 +247,39 @@ class LolzClient:
                 continue
         raise LolzError(f"Не удалось изменить цену: {_describe_api_error(last_err)}")
 
+    async def get_sell_item_state(self, sell_item_id: int) -> tuple[str, float | None]:
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
+        try:
+            async with httpx.AsyncClient(timeout=15) as http:
+                resp = await http.get(f"https://api.lzt.market/{sell_item_id}", headers=headers)
+                if resp.status_code == 404:
+                    return "deleted", None
+                if resp.status_code != 200:
+                    return "unknown", None
+                data = resp.json()
+        except Exception as e:
+            log.debug("Ошибка проверки лота #%s: %s", sell_item_id, e)
+            return "unknown", None
+
+        item = data.get("item") if isinstance(data, dict) and isinstance(data.get("item"), dict) else data
+        if not isinstance(item, dict):
+            return "unknown", None
+
+        state = str(item.get("item_state") or "").lower()
+        price_val = item.get("price")
+        try:
+            price = float(price_val) if price_val is not None else None
+        except (TypeError, ValueError):
+            price = None
+
+        if state in ("paid", "sold") or item.get("buyer") or item.get("sold_at"):
+            return "sold", price
+        if state in ("deleted", "closed", "cancelled", "rejected"):
+            return "deleted", price
+        if state in ("active", "awaiting", ""):
+            return "active", price
+        return "unknown", price
+
     @staticmethod
     def extract_hex_dc(data: dict) -> tuple[str | None, int | None]:
         hex_key = None
