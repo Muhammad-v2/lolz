@@ -5,7 +5,7 @@ import logging
 import re
 from typing import Awaitable, Callable
 
-from telethon import TelegramClient, events
+from telethon import TelegramClient
 from telethon.crypto import AuthKey
 from telethon.errors import (
     FloodWaitError,
@@ -14,12 +14,14 @@ from telethon.errors import (
     PhoneCodeInvalidError,
     SessionPasswordNeededError,
 )
+from telethon.errors.common import TypeNotFoundError
 from telethon.sessions import MemorySession
 from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.functions.auth import LogOutRequest, ResendCodeRequest, ResetAuthorizationsRequest
 from telethon.tl.functions.channels import LeaveChannelRequest
 from telethon.tl.functions.contacts import DeleteContactsRequest, GetContactsRequest
 from telethon.tl.functions.help import GetConfigRequest
+from telethon.tl.functions.updates import GetDifferenceRequest, GetStateRequest
 from telethon.tl.types import InputPeerUser, PeerUser
 
 from config import (
@@ -86,7 +88,7 @@ def _normalize_phone(phone: str | None) -> str:
 
 
 async def _resolve_dc_address(dc_id: int) -> tuple[str, int]:
-    bootstrap = TelegramClient(MemorySession(), API_ID, API_HASH)
+    bootstrap = TelegramClient(MemorySession(), API_ID, API_HASH, receive_updates=False)
     try:
         await asyncio.wait_for(bootstrap.connect(), timeout=10)
         config = await asyncio.wait_for(bootstrap(GetConfigRequest()), timeout=10)
@@ -137,6 +139,7 @@ async def connect_from_hex_dc(hex_key: str, dc_id: int) -> TelegramClient:
         app_version=TG_APP_VERSION,
         lang_code=TG_LANG_CODE,
         system_lang_code=TG_SYSTEM_LANG_CODE,
+        receive_updates=False,
     )
     client.session.set_dc(dc_id, ip, port)
 
@@ -163,13 +166,13 @@ async def _resolve_service_peer(client: TelegramClient):
     for folder in (None, 1):
         try:
             async def _scan(f=folder):
-                kwargs = {"limit": 200} if f is None else {"limit": 50, "folder": f}
+                kwargs = {"limit": 100} if f is None else {"limit": 50, "folder": f}
                 async for dialog in client.iter_dialogs(**kwargs):
                     if dialog.id == TELEGRAM_SERVICE_ID:
                         return dialog.input_entity
                 return None
 
-            peer = await asyncio.wait_for(_scan(), timeout=15)
+            peer = await asyncio.wait_for(_scan(), timeout=12)
             if peer is not None:
                 return peer
         except Exception as e:
@@ -181,20 +184,21 @@ async def _resolve_service_peer(client: TelegramClient):
         return InputPeerUser(TELEGRAM_SERVICE_ID, 0)
 
 
-async def prepare_client_for_code(client: TelegramClient) -> tuple[int, str, object]:
-    try:
-        await asyncio.wait_for(client.catch_up(), timeout=8)
-    except Exception as e:
-        log.debug("catch_up пропущен: %s", e)
-
+async def prepare_client_for_code(client: TelegramClient) -> tuple[int, str, object, object]:
     try:
         await asyncio.wait_for(client(UpdateStatusRequest(offline=False)), timeout=8)
     except Exception as e:
         log.debug("UpdateStatusRequest: %s", e)
 
+    state = None
+    try:
+        state = await asyncio.wait_for(client(GetStateRequest()), timeout=8)
+    except Exception as e:
+        log.warning("Не удалось получить GetStateRequest: %s", e)
+
     peer = await _resolve_service_peer(client)
     baseline_id, last_date = await _get_last_service_msg_info(client, peer)
-    return baseline_id, last_date, peer
+    return baseline_id, last_date, peer, state
 
 
 async def _get_last_service_msg_info(client: TelegramClient, peer=None) -> tuple[int, str]:
@@ -230,7 +234,7 @@ def _extract_code(text: str | None) -> str | None:
         text,
         flags=re.IGNORECASE,
     )
-    if m and m.group(1) != "777000":
+    if m and m.group(1) not in ("777000", "42777"):
         return m.group(1)
 
     low = text.lower()
@@ -241,8 +245,28 @@ def _extract_code(text: str | None) -> str | None:
         return None
 
     for candidate in re.findall(r"(?<!\d)(\d{5,6})(?!\d)", text):
-        if candidate != "777000":
+        if candidate not in ("777000", "42777"):
             return candidate
+    return None
+
+
+def _extract_code_from_raw_bytes(raw: bytes | None) -> str | None:
+    if not raw:
+        return None
+    text = raw.decode("utf-8", errors="ignore")
+    # Сначала ищем явный паттерн кода входа в читаемом тексте
+    m = re.search(
+        r"(?:login\s*code|verification\s*code|code|код(?:\s+для\s+входа)?(?:\s+в\s+telegram)?|código|kode)[^\n\d]{0,40}(\d{5,6})\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m and m.group(1) not in ("777000", "42777"):
+        return m.group(1)
+    # Иначе ищем длинные читаемые фрагменты текста без бинарного мусора
+    for chunk in re.findall(r"[A-Za-zА-Яа-я0-9 .,!?:;\-_'\"\n]{25,}", text):
+        code = _extract_code(chunk)
+        if code:
+            return code
     return None
 
 
@@ -250,132 +274,149 @@ async def _wait_for_code(
     client: TelegramClient,
     baseline_msg_id: int,
     service_peer=None,
+    state=None,
     timeout: int = 80,
     lolz_code_fetcher: Callable[[], Awaitable[str | None]] | None = None,
     stale_lolz_code: str | None = None,
     stale_lolz_known: bool = False,
     on_resend: Callable[[], Awaitable[None]] | None = None,
 ) -> str | None:
-    code_holder: dict[str, str | None] = {"code": None}
     seen_ids: set[int] = set()
     peer_holder = {"peer": service_peer or TELEGRAM_SERVICE_ID}
+    state_holder = {"state": state}
 
-    async def _check_message(msg) -> bool:
+    def _check_message(msg) -> str | None:
         if msg is None or getattr(msg, "id", None) is None:
-            return False
+            return None
         msg_id = int(msg.id)
         if msg_id in seen_ids or msg_id <= baseline_msg_id:
-            return False
+            return None
         seen_ids.add(msg_id)
         if getattr(msg, "out", False):
-            return False
+            return None
         text = getattr(msg, "raw_text", None) or getattr(msg, "message", None) or getattr(msg, "text", None)
-        code = _extract_code(text)
-        if code:
-            code_holder["code"] = code
-            return True
-        return False
+        return _extract_code(text)
 
-    @client.on(events.NewMessage(incoming=True))
-    async def _on_code(event):
-        if code_holder["code"]:
-            return
-        sender_id = getattr(event, "sender_id", None)
-        chat_id = getattr(event, "chat_id", None)
-        if sender_id != TELEGRAM_SERVICE_ID and chat_id != TELEGRAM_SERVICE_ID:
-            return
-        await _check_message(event.message)
+    async def _poll_difference() -> str | None:
+        st = state_holder["state"]
+        if st is None:
+            return None
+        try:
+            diff = await client(GetDifferenceRequest(pts=st.pts, date=st.date, qts=st.qts))
+        except TypeNotFoundError as e:
+            code = _extract_code_from_raw_bytes(getattr(e, "remaining", None))
+            if code:
+                log.info("Код %s извлечён из сырых байтов GetDifference (TypeNotFoundError)", code)
+                return code
+            return None
+
+        for msg in getattr(diff, "new_messages", None) or []:
+            text = getattr(msg, "message", None) or getattr(msg, "raw_text", None)
+            code = _extract_code(text)
+            if code:
+                return code
+        new_st = getattr(diff, "state", None) or getattr(diff, "intermediate_state", None)
+        if new_st is not None:
+            state_holder["state"] = new_st
+        return None
 
     async def _poll_messages() -> str | None:
-        async for msg in client.iter_messages(peer_holder["peer"], limit=10):
-            if int(msg.id) <= baseline_msg_id:
-                break
-            if await _check_message(msg):
-                return code_holder["code"]
+        try:
+            async for msg in client.iter_messages(peer_holder["peer"], limit=10):
+                if int(msg.id) <= baseline_msg_id:
+                    break
+                found = _check_message(msg)
+                if found:
+                    return found
+        except TypeNotFoundError as e:
+            code = _extract_code_from_raw_bytes(getattr(e, "remaining", None))
+            if code:
+                log.info("Код %s извлечён из сырых байтов iter_messages", code)
+                return code
         return None
 
     async def _poll_top_dialogs() -> str | None:
-        dialogs = await client.get_dialogs(limit=15)
-        for d in dialogs:
-            if d.id == TELEGRAM_SERVICE_ID:
-                peer_holder["peer"] = d.input_entity
-                if d.message and await _check_message(d.message):
-                    return code_holder["code"]
-                break
+        try:
+            dialogs = await client.get_dialogs(limit=15)
+            for d in dialogs:
+                if d.id == TELEGRAM_SERVICE_ID:
+                    peer_holder["peer"] = d.input_entity
+                    if d.message:
+                        found = _check_message(d.message)
+                        if found:
+                            return found
+                    break
+        except TypeNotFoundError as e:
+            code = _extract_code_from_raw_bytes(getattr(e, "remaining", None))
+            if code:
+                log.info("Код %s извлечён из сырых байтов get_dialogs", code)
+                return code
         return None
 
     loop = asyncio.get_running_loop()
     start_ts = loop.time()
     deadline = start_ts + timeout
     last_lolz_poll = 0.0
-    last_catch_up = 0.0
     last_dialogs_poll = 0.0
     resent_once = False
 
-    try:
-        while loop.time() < deadline:
-            if code_holder["code"]:
-                return code_holder["code"]
+    while loop.time() < deadline:
+        now = loop.time()
 
-            now = loop.time()
-
-            if not resent_once and on_resend is not None and (now - start_ts) >= 30.0:
-                resent_once = True
-                try:
-                    await on_resend()
-                except Exception as e:
-                    log.warning("Повторный запрос кода не удался: %s", e)
-
-            if (now - last_catch_up) >= 4.5:
-                last_catch_up = now
-                try:
-                    await asyncio.wait_for(client.catch_up(), timeout=6)
-                except Exception:
-                    pass
-
+        if not resent_once and on_resend is not None and (now - start_ts) >= 30.0:
+            resent_once = True
             try:
-                found = await asyncio.wait_for(_poll_messages(), timeout=8)
+                await on_resend()
+            except Exception as e:
+                log.warning("Повторный запрос кода не удался: %s", e)
+
+        try:
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout=10)
+        except Exception as e:
+            log.debug("Проверка соединения bought_client: %s", e)
+
+        try:
+            found = await asyncio.wait_for(_poll_difference(), timeout=8)
+            if found:
+                return found
+        except Exception as e:
+            log.debug("Опрос GetDifference: %s", e)
+
+        try:
+            found = await asyncio.wait_for(_poll_messages(), timeout=8)
+            if found:
+                return found
+        except Exception as e:
+            log.debug("Опрос iter_messages 777000: %s", e)
+
+        if (now - last_dialogs_poll) >= 6.0:
+            last_dialogs_poll = now
+            try:
+                found = await asyncio.wait_for(_poll_top_dialogs(), timeout=8)
                 if found:
                     return found
+            except Exception:
+                pass
+
+        if (
+            lolz_code_fetcher is not None
+            and stale_lolz_known
+            and (now - start_ts) >= 10.0
+            and (now - last_lolz_poll) >= 5.0
+        ):
+            last_lolz_poll = now
+            try:
+                lcode = await asyncio.wait_for(lolz_code_fetcher(), timeout=8)
+                if lcode and lcode != stale_lolz_code:
+                    log.info("Код получен через Lolz API после запроса кода")
+                    return str(lcode).strip()
             except Exception as e:
-                log.debug("Опрос 777000 через iter_messages: %s", e)
-                try:
-                    found = await asyncio.wait_for(_poll_top_dialogs(), timeout=8)
-                    if found:
-                        return found
-                except Exception:
-                    pass
+                log.debug("Опрос Lolz API для кода: %s", e)
 
-            # Раз в 6 секунд также проверяем верхние диалоги напрямую (на случай удалённого ранее чата)
-            if (now - last_dialogs_poll) >= 6.0:
-                last_dialogs_poll = now
-                try:
-                    found = await asyncio.wait_for(_poll_top_dialogs(), timeout=8)
-                    if found:
-                        return found
-                except Exception:
-                    pass
+        await asyncio.sleep(1.5)
 
-            if (
-                lolz_code_fetcher is not None
-                and stale_lolz_known
-                and (now - start_ts) >= 10.0
-                and (now - last_lolz_poll) >= 5.0
-            ):
-                last_lolz_poll = now
-                try:
-                    lcode = await asyncio.wait_for(lolz_code_fetcher(), timeout=8)
-                    if lcode and lcode != stale_lolz_code:
-                        log.info("Код получен через Lolz API после запроса кода")
-                        return str(lcode).strip()
-                except Exception as e:
-                    log.debug("Опрос Lolz API для кода: %s", e)
-
-            await asyncio.sleep(1.5)
-    finally:
-        client.remove_event_handler(_on_code)
-
-    return code_holder["code"]
+    return None
 
 
 async def create_new_session(
@@ -396,10 +437,13 @@ async def create_new_session(
     baseline_msg_id = 0
     last_msg_date = "—"
     service_peer = None
+    state = None
     stale_lolz_code = None
     stale_lolz_known = False
     if not preloaded_code:
-        baseline_msg_id, last_msg_date, service_peer = await prepare_client_for_code(client_for_code_receiving)
+        baseline_msg_id, last_msg_date, service_peer, state = await prepare_client_for_code(
+            client_for_code_receiving
+        )
         if lolz_code_fetcher is not None:
             try:
                 stale_lolz_code = await asyncio.wait_for(lolz_code_fetcher(), timeout=8)
@@ -427,6 +471,7 @@ async def create_new_session(
         app_version=TG_APP_VERSION,
         lang_code=TG_LANG_CODE,
         system_lang_code=TG_SYSTEM_LANG_CODE,
+        receive_updates=False,
     )
 
     try:
@@ -497,6 +542,7 @@ async def create_new_session(
             client_for_code_receiving,
             baseline_msg_id=baseline_msg_id,
             service_peer=service_peer,
+            state=state,
             timeout=80,
             lolz_code_fetcher=lolz_code_fetcher,
             stale_lolz_code=stale_lolz_code,
