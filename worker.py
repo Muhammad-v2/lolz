@@ -257,6 +257,15 @@ class Worker:
         bought_client = await connect_from_hex_dc(acc.hex_key, int(acc.dc_id))
         new_client = None
         try:
+            await self.send_log(f"🔒 #{item_id}: завершаю старые чужие сессии...")
+            await terminate_other_sessions(bought_client)
+            try:
+                await asyncio.wait_for(bought_client.disconnect(), timeout=5)
+                await asyncio.wait_for(bought_client.connect(), timeout=15)
+            except Exception as e:
+                log.warning("Переподключение bought_client после ResetAuthorizations: %s", e)
+            await db.update_purchase_status(item_id, "sessions_terminated")
+
             await self.send_log(f"🆕 #{item_id}: запрашиваю код и создаю новую сессию...")
             session_task = asyncio.create_task(
                 create_new_session(
@@ -297,11 +306,6 @@ class Worker:
                 buy_url=f"https://lzt.market/{item_id}/",
                 telegram_user_id=acc.telegram_user_id,
             )
-
-            # Завершаем прочие сессии только после успешного создания новой сессии
-            await self.send_log(f"🔒 #{item_id}: завершаю старые чужие сессии...")
-            await terminate_other_sessions(bought_client)
-            await db.update_purchase_status(item_id, "sessions_terminated")
 
             try:
                 await asyncio.wait_for(bought_client.disconnect(), timeout=5)
