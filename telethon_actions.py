@@ -30,6 +30,7 @@ from config import (
     TG_APP_VERSION,
     TG_DEVICE_MODEL,
     TG_LANG_CODE,
+    TG_PROXY,
     TG_SYSTEM_LANG_CODE,
     TG_SYSTEM_VERSION,
 )
@@ -39,17 +40,32 @@ log = logging.getLogger("telethon_actions")
 TELEGRAM_SERVICE_ID = 777000
 SPAMBOT_USERNAME = "SpamBot"
 
-DC_ADDRESSES = {
-    1: "149.154.175.53",
-    2: "149.154.167.51",
-    3: "149.154.175.100",
-    4: "149.154.167.91",
-    5: "91.108.56.130",
+DC_ADDRESSES: dict[int, tuple[str, int]] = {
+    1: ("149.154.175.53", 443),
+    2: ("149.154.167.51", 443),
+    3: ("149.154.175.100", 443),
+    4: ("149.154.167.91", 443),
+    5: ("91.108.56.130", 443),
 }
+_DC_CACHE: dict[int, tuple[str, int]] = dict(DC_ADDRESSES)
 
 
 class AccountPipelineError(Exception):
     pass
+
+
+def _client_kwargs() -> dict:
+    kwargs: dict = {
+        "device_model": TG_DEVICE_MODEL,
+        "system_version": TG_SYSTEM_VERSION,
+        "app_version": TG_APP_VERSION,
+        "lang_code": TG_LANG_CODE,
+        "system_lang_code": TG_SYSTEM_LANG_CODE,
+        "receive_updates": False,
+    }
+    if TG_PROXY is not None:
+        kwargs["proxy"] = TG_PROXY
+    return kwargs
 
 
 def _normalize_hex(hex_key: str) -> str:
@@ -87,8 +103,14 @@ def _normalize_phone(phone: str | None) -> str:
     return p
 
 
-async def _resolve_dc_address(dc_id: int) -> tuple[str, int]:
-    bootstrap = TelegramClient(MemorySession(), API_ID, API_HASH, receive_updates=False)
+async def _resolve_dc_address(dc_id: int, refresh: bool = False) -> tuple[str, int]:
+    if not refresh and dc_id in _DC_CACHE:
+        return _DC_CACHE[dc_id]
+
+    bootstrap_kwargs = {"receive_updates": False}
+    if TG_PROXY is not None:
+        bootstrap_kwargs["proxy"] = TG_PROXY
+    bootstrap = TelegramClient(MemorySession(), API_ID, API_HASH, **bootstrap_kwargs)
     try:
         await asyncio.wait_for(bootstrap.connect(), timeout=10)
         config = await asyncio.wait_for(bootstrap(GetConfigRequest()), timeout=10)
@@ -99,7 +121,9 @@ async def _resolve_dc_address(dc_id: int) -> tuple[str, int]:
         if not candidates:
             candidates = [o for o in config.dc_options if o.id == dc_id and not o.ipv6]
         if candidates:
-            return candidates[0].ip_address, candidates[0].port
+            addr = (candidates[0].ip_address, candidates[0].port)
+            _DC_CACHE[dc_id] = addr
+            return addr
     except Exception as e:
         log.warning("Не удалось получить актуальный адрес DC%s: %s", dc_id, e)
     finally:
@@ -108,10 +132,9 @@ async def _resolve_dc_address(dc_id: int) -> tuple[str, int]:
         except Exception:
             pass
 
-    ip = DC_ADDRESSES.get(dc_id)
-    if not ip:
-        raise AccountPipelineError(f"Неизвестный DC ID: {dc_id}")
-    return ip, 443
+    if dc_id in _DC_CACHE:
+        return _DC_CACHE[dc_id]
+    raise AccountPipelineError(f"Неизвестный DC ID: {dc_id}")
 
 
 async def connect_from_hex_dc(hex_key: str, dc_id: int) -> TelegramClient:
@@ -130,23 +153,18 @@ async def connect_from_hex_dc(hex_key: str, dc_id: int) -> TelegramClient:
     session.set_dc(dc_id, ip, port)
     session.auth_key = AuthKey(data=key_bytes)
 
-    client = TelegramClient(
-        session,
-        API_ID,
-        API_HASH,
-        device_model=TG_DEVICE_MODEL,
-        system_version=TG_SYSTEM_VERSION,
-        app_version=TG_APP_VERSION,
-        lang_code=TG_LANG_CODE,
-        system_lang_code=TG_SYSTEM_LANG_CODE,
-        receive_updates=False,
-    )
+    client = TelegramClient(session, API_ID, API_HASH, **_client_kwargs())
     client.session.set_dc(dc_id, ip, port)
 
     try:
         await asyncio.wait_for(client.connect(), timeout=15)
-    except Exception as e:
-        raise AccountPipelineError(f"Не удалось подключиться к DC{dc_id}: {e}") from e
+    except Exception as first_err:
+        ip, port = await _resolve_dc_address(dc_id, refresh=True)
+        client.session.set_dc(dc_id, ip, port)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=15)
+        except Exception as e:
+            raise AccountPipelineError(f"Не удалось подключиться к DC{dc_id}: {e}") from first_err
 
     if not await asyncio.wait_for(client.is_user_authorized(), timeout=15):
         await client.disconnect()
@@ -254,7 +272,6 @@ def _extract_code_from_raw_bytes(raw: bytes | None) -> str | None:
     if not raw:
         return None
     text = raw.decode("utf-8", errors="ignore")
-    # Сначала ищем явный паттерн кода входа в читаемом тексте
     m = re.search(
         r"(?:login\s*code|verification\s*code|code|код(?:\s+для\s+входа)?(?:\s+в\s+telegram)?|código|kode)[^\n\d]{0,40}(\d{5,6})\b",
         text,
@@ -262,7 +279,6 @@ def _extract_code_from_raw_bytes(raw: bytes | None) -> str | None:
     )
     if m and m.group(1) not in ("777000", "42777"):
         return m.group(1)
-    # Иначе ищем длинные читаемые фрагменты текста без бинарного мусора
     for chunk in re.findall(r"[A-Za-zА-Яа-я0-9 .,!?:;\-_'\"\n]{25,}", text):
         code = _extract_code(chunk)
         if code:
@@ -462,17 +478,7 @@ async def create_new_session(
     ):
         new_session.set_dc(int(src_session.dc_id), src_session.server_address, int(src_session.port))
 
-    new_client = TelegramClient(
-        new_session,
-        API_ID,
-        API_HASH,
-        device_model=TG_DEVICE_MODEL,
-        system_version=TG_SYSTEM_VERSION,
-        app_version=TG_APP_VERSION,
-        lang_code=TG_LANG_CODE,
-        system_lang_code=TG_SYSTEM_LANG_CODE,
-        receive_updates=False,
-    )
+    new_client = TelegramClient(new_session, API_ID, API_HASH, **_client_kwargs())
 
     try:
         await asyncio.wait_for(new_client.connect(), timeout=15)

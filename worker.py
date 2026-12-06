@@ -5,10 +5,11 @@ import logging
 import time
 
 import db
-from lolz_client import LolzClient, LolzError
+from lolz_client import BoughtAccountData, LolzClient, LolzError
 from email_login import try_attach_email
 from telethon_actions import (
     AccountPipelineError,
+    check_spam_block,
     cleanup_account,
     connect_from_hex_dc,
     create_new_session,
@@ -26,6 +27,7 @@ class Worker:
         self.lolz = LolzClient()
         self._running = False
         self._skip_items: dict[int, float] = {}
+        self._balance_cache: tuple[float, float] | None = None
 
     async def stop(self):
         self._running = False
@@ -43,6 +45,18 @@ class Worker:
             self._skip_items.pop(item_id, None)
             return False
         return True
+
+    async def _get_cached_balance(self, max_age: float = 45.0) -> float | None:
+        now = time.monotonic()
+        if self._balance_cache is not None and (now - self._balance_cache[1]) < max_age:
+            return self._balance_cache[0]
+        try:
+            bal = await self.lolz.get_balance()
+            self._balance_cache = (bal, now)
+            return bal
+        except Exception as e:
+            log.debug("Не удалось проверить баланс: %s", e)
+            return None
 
     async def sync_sales(self):
         listed = await db.list_listed_purchases(limit=200)
@@ -91,15 +105,27 @@ class Worker:
             await asyncio.sleep(max(3, interval))
 
     async def _tick(self):
-        remaining = await db.get_queue()
+        settings = await db.get_settings()
+        try:
+            remaining = int(settings.get("queue_remaining", "0"))
+        except (TypeError, ValueError):
+            remaining = 0
         if remaining <= 0:
             return
-        price_min = float(await db.get_setting("buy_min_price"))
-        price_max = float(await db.get_setting("buy_max_price"))
-        spam = await db.get_setting("filter_spam")
-        password = await db.get_setting("filter_password")
-        session_age_value = int(await db.get_setting("session_age_value"))
-        session_age_period = await db.get_setting("session_age_period")
+
+        price_min = float(settings["buy_min_price"])
+        price_max = float(settings["buy_max_price"])
+        spam = settings["filter_spam"]
+        password = settings["filter_password"]
+        session_age_value = int(settings["session_age_value"])
+        session_age_period = settings["session_age_period"]
+
+        balance = await self._get_cached_balance()
+        if balance is not None and balance < price_min:
+            await self.send_log(
+                f"💸 Недостаточно средств на Lolz ({balance:.2f}₽ < {price_min:.2f}₽). Покупку пропускаю."
+            )
+            return
 
         items = await asyncio.wait_for(
             self.lolz.search_telegram_accounts(
@@ -118,23 +144,43 @@ class Worker:
         now = time.monotonic()
         self._skip_items = {k: v for k, v in self._skip_items.items() if v > now}
 
+        candidate_ids = [
+            int(it.get("item_id") or it.get("itemId") or it.get("id"))
+            for it in items[:20]
+            if (it.get("item_id") or it.get("itemId") or it.get("id")) is not None
+        ]
+        known_ids = await db.get_known_item_ids(candidate_ids)
+
         for item in items[:20]:
-            if await db.get_queue() <= 0:
+            if not self._running or await db.get_queue() <= 0:
                 return
             item_id = item.get("item_id") or item.get("itemId") or item.get("id")
             if item_id is None:
                 continue
             item_id = int(item_id)
-            if self._is_skipped(item_id):
+            if self._is_skipped(item_id) or item_id in known_ids:
                 continue
 
             price = float(item.get("price", price_max))
+            if balance is not None and balance < price:
+                continue
+
             try:
-                await self._buy_and_process(item_id, price, item)
+                await self._buy_and_process(item_id, price, settings)
+                known_ids.add(item_id)
+                self._balance_cache = None
+                if await db.get_queue() > 0:
+                    await asyncio.sleep(3)
+                    balance = await self._get_cached_balance(max_age=0)
+                    continue
                 return
             except LolzError as e:
                 msg = str(e)
                 low = msg.lower()
+                if any(m in low for m in ("недостаточно", "insufficient", "401", "unauthorized")):
+                    await self.send_log(f"⛔ Ошибка аккаунта Lolz ({msg[:150]}). Останавливаю цикл.")
+                    self._balance_cache = None
+                    return
                 self._mark_skip(item_id, 600)
                 if "продан" in low or "sold" in low or "already" in low or "недоступен" in low:
                     await self.send_log(f"ℹ️ Лот #{item_id} уже купили раньше нас, пробую следующий")
@@ -177,56 +223,46 @@ class Worker:
             )
         return text[:500]
 
-    async def _buy_and_process(self, item_id: int, price: float, item: dict):
+    async def _buy_and_process(self, item_id: int, price: float, settings: dict):
         await self.send_log(f"🛒 Покупаю лот #{item_id} за {price}₽...")
         await self.lolz.buy_item(item_id, price)
         await db.queue_consume_one()
         await db.add_spent(price)
+        # Фиксируем покупку сразу, чтобы аккаунт не потерялся при сбое get_item_login_data
+        await db.add_purchase(item_id, price)
 
-        data = await self.lolz.get_item_login_data(item_id)
-        hex_key_bought, dc_id_bought = LolzClient.extract_hex_dc(data)
-        phone, country, country_code = LolzClient.extract_phone_country(data)
-
-        cloud_password = None
-        for key in ("telegram_password", "cloud_password", "password_2fa", "tfa_password"):
-            val = data.get(key)
-            if val is not None and str(val).strip():
-                cloud_password = str(val).strip()
-                break
-
-        await db.add_purchase(item_id, price, phone or "", country, country_code)
-        await self.send_log(
-            f"✅ Куплен аккаунт #{item_id}\n"
-            f"Телефон: {phone}\nСтрана: {country}\nКод: {country_code or '—'}\n"
-            f"Цена: {price}₽\n"
-            f"User ID: {data.get('telegram_id') or data.get('telegramId') or '—'}\n"
-            f"HEX: {'есть' if hex_key_bought else 'нет'}, DC: {dc_id_bought or 'нет'}"
+        acc: BoughtAccountData = await self.lolz.get_bought_account(item_id)
+        await db.update_purchase_info(
+            item_id,
+            phone=acc.phone or "",
+            country=acc.country,
+            country_code=acc.country_code,
+            telegram_user_id=acc.telegram_user_id or None,
         )
 
-        if not hex_key_bought or not dc_id_bought:
+        await self.send_log(
+            f"✅ Куплен аккаунт #{item_id}\n"
+            f"Телефон: {acc.phone}\nСтрана: {acc.country}\nКод: {acc.country_code or '—'}\n"
+            f"Цена: {price}₽\n"
+            f"User ID: {acc.telegram_user_id or '—'}\n"
+            f"HEX: {'есть' if acc.hex_key else 'нет'}, DC: {acc.dc_id or 'нет'}"
+        )
+
+        if not acc.hex_key or not acc.dc_id:
             await db.update_purchase_status(item_id, "error", "Нет HEX/DC от Lolz")
-            raw = str(data)[:3500]
+            raw = str(acc.raw)[:3500]
             await self.send_log(f"❌ #{item_id}: не получены HEX/DC, остановлен.\nСырой ответ:\n{raw}")
             raise AccountPipelineError("Нет HEX/DC от Lolz")
 
-        bought_client = await connect_from_hex_dc(hex_key_bought, int(dc_id_bought))
+        bought_client = await connect_from_hex_dc(acc.hex_key, int(acc.dc_id))
         new_client = None
         try:
-            await self.send_log(f"🔒 #{item_id}: завершаю старые чужие сессии...")
-            await terminate_other_sessions(bought_client)
-            try:
-                await asyncio.wait_for(bought_client.disconnect(), timeout=5)
-                await asyncio.wait_for(bought_client.connect(), timeout=15)
-            except Exception as e:
-                log.warning("Переподключение bought_client после ResetAuthorizations: %s", e)
-            await db.update_purchase_status(item_id, "sessions_terminated")
-
             await self.send_log(f"🆕 #{item_id}: запрашиваю код и создаю новую сессию...")
             session_task = asyncio.create_task(
                 create_new_session(
                     bought_client,
-                    phone,
-                    password=cloud_password,
+                    acc.phone,
+                    password=acc.cloud_password,
                     lolz_code_fetcher=lambda: self.lolz.get_login_code(item_id),
                 )
             )
@@ -259,8 +295,13 @@ class Worker:
                 hex_key=hex_key,
                 dc_id=dc_id,
                 buy_url=f"https://lzt.market/{item_id}/",
-                telegram_user_id=str(data.get("telegram_id") or data.get("telegramId") or ""),
+                telegram_user_id=acc.telegram_user_id,
             )
+
+            # Завершаем прочие сессии только после успешного создания новой сессии
+            await self.send_log(f"🔒 #{item_id}: завершаю старые чужие сессии...")
+            await terminate_other_sessions(bought_client)
+            await db.update_purchase_status(item_id, "sessions_terminated")
 
             try:
                 await asyncio.wait_for(bought_client.disconnect(), timeout=5)
@@ -275,6 +316,11 @@ class Worker:
                 f"не удалось {cleanup_report['failed']}"
             )
 
+            spam_status = "unknown"
+            if str(settings.get("check_spam_block", "0")) == "1":
+                spam_status = await check_spam_block(new_client)
+                await self.send_log(f"🛡 #{item_id}: спам-блок = {spam_status}")
+
             try:
                 email_ok, email_info = await try_attach_email(new_client)
                 if email_ok:
@@ -284,44 +330,33 @@ class Worker:
             except Exception as e:
                 await self.send_log(f"⚠️ #{item_id}: ошибка смены почты ({e})")
 
-            sell_price = float(await db.get_setting("sell_price"))
-            title_tpl = await db.get_setting("title_template")
-            clean_code = (country_code or "?").lstrip("+")
+            sell_price = float(settings["sell_price"])
+            title_tpl = settings["title_template"]
+            clean_code = (acc.country_code or "?").lstrip("+")
             try:
-                title = title_tpl.format(code=clean_code, country=country or "—")
+                title = title_tpl.format(code=clean_code, country=acc.country or "—")
             except Exception:
-                title = f"+{clean_code} {country or '—'} | Чистый | Не трогал"
+                title = f"+{clean_code} {acc.country or '—'} | Чистый | Не трогал"
 
-            after_purchase_note = await db.get_setting("sell_description")
-            buyer_note = await db.get_setting("sell_buyer_note")
+            after_purchase_note = settings["sell_description"]
+            buyer_note = settings["sell_buyer_note"]
             information = f"{after_purchase_note}\n{buyer_note}".strip()
 
             await self.send_log(f"📤 #{item_id}: выставляю на продажу за {sell_price}₽...")
-            sell_result = None
-            last_error = None
-            for attempt in range(1, 4):
-                try:
-                    sell_result = await self.lolz.list_for_sale(
-                        title=title,
-                        price=sell_price,
-                        description="",
-                        information=information,
-                        hex_key=hex_key,
-                        dc_id=dc_id,
-                    )
-                    last_error = None
-                    break
-                except LolzError as e:
-                    last_error = e
-                    if "503" in str(e) or "502" in str(e) or "504" in str(e):
-                        await asyncio.sleep(5 * attempt)
-                        continue
-                    raise
-
-            if sell_result is None:
-                await db.update_purchase_status(item_id, "cleaned_not_listed", str(last_error))
+            try:
+                sell_result = await self.lolz.list_for_sale(
+                    title=title,
+                    price=sell_price,
+                    description="",
+                    information=information,
+                    hex_key=hex_key,
+                    dc_id=dc_id,
+                )
+            except LolzError as e:
+                await db.update_purchase_status(item_id, "cleaned_not_listed", str(e))
+                await db.set_purchase_extra(item_id, spam_status=spam_status)
                 await self.send_log(
-                    f"⚠️ #{item_id}: аккаунт готов, но выставить не удалось: {last_error}\n"
+                    f"⚠️ #{item_id}: аккаунт готов, но выставить не удалось: {e}\n"
                     f"Можно повторить вручную."
                 )
                 return
@@ -352,8 +387,8 @@ class Worker:
                 sell_url=f"https://lzt.market/{sell_item_id}/" if sell_item_id else None,
                 hex_key=hex_key,
                 dc_id=dc_id,
-                telegram_user_id=str(data.get("telegram_id") or data.get("telegramId") or ""),
-                spam_status="unknown",
+                telegram_user_id=acc.telegram_user_id,
+                spam_status=spam_status,
             )
             await self.send_log(
                 f"💰 Аккаунт #{item_id} выставлен на продажу за {sell_price}₽:\n{title}"

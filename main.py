@@ -5,7 +5,7 @@ from aiohttp import web
 
 from config import ADMIN_ID, API_HASH, API_ID, BOT_TOKEN, DATABASE_URL, LOLZ_TOKEN
 import db
-from bot import bot, dp, send_log
+from bot import bot, close_lolz_client, dp, send_log
 from worker import Worker
 
 logging.basicConfig(
@@ -26,6 +26,7 @@ async def run_web_server():
     port = int(os.getenv("PORT", "10000"))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    return runner
 
 
 def _check_env():
@@ -47,7 +48,7 @@ def _check_env():
 async def main():
     _check_env()
     await db.init_db()
-    await run_web_server()
+    runner = await run_web_server()
     worker = Worker(send_log)
     worker_task = asyncio.create_task(worker.run_forever())
     try:
@@ -56,6 +57,12 @@ async def main():
     finally:
         await worker.stop()
         worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+        await close_lolz_client()
+        await runner.cleanup()
 
 
 if __name__ == "__main__":

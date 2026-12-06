@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import logging
+from typing import Any
 
 import httpx
 from lztmarketapi import (
@@ -28,8 +30,48 @@ def _describe_api_error(e: BaseException) -> str:
     return str(e)
 
 
+def _err_blob(e: BaseException) -> str:
+    parts = [str(e)]
+    for attr in ("response", "body", "payload", "data", "content", "message", "errors", "error", "args"):
+        val = getattr(e, attr, None)
+        if val is not None:
+            try:
+                parts.append(str(val))
+            except Exception:
+                pass
+    return " ".join(parts).lower()
+
+
+def _is_retryable_api_error(e: BaseException) -> tuple[bool, bool]:
+    """Возвращает (is_retry_request, is_rate_or_5xx)."""
+    combined = _err_blob(e)
+    is_retry = "retry_request" in combined or "retry request" in combined
+    status = getattr(e, "status_code", None)
+    is_rate_or_5xx = (
+        isinstance(e, RateLimitError)
+        or status in (429, 502, 503, 504)
+        or any(code in combined for code in ("429", "502", "503", "504", "rate limit exceeded", "too many requests"))
+    )
+    return is_retry, is_rate_or_5xx
+
+
 class LolzError(Exception):
     pass
+
+
+@dataclass
+class BoughtAccountData:
+    """Нормализованные данные купленного аккаунта от Lolz Market."""
+
+    item_id: int
+    hex_key: str | None
+    dc_id: int | None
+    phone: str | None
+    country: str
+    country_code: str
+    cloud_password: str | None = None
+    telegram_user_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
 
 
 COUNTRY_INFO = {
@@ -87,11 +129,17 @@ class LolzClient:
     def __init__(self, token: str = LOLZ_TOKEN):
         self._token = token
         self._market = AsyncLZTMarket(token, locale="ru-RU")
+        self._http = httpx.AsyncClient(
+            base_url="https://api.lzt.market",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=15,
+        )
 
     async def close(self):
         result = self._market.close()
         if asyncio.iscoroutine(result):
             await result
+        await self._http.aclose()
 
     async def search_telegram_accounts(
         self,
@@ -118,21 +166,17 @@ class LolzClient:
             raise LolzError(f"Поиск не удался: {_describe_api_error(e)}") from e
         return [item.model_dump() for item in response.items]
 
-    async def get_balance(self):
+    async def get_balance(self) -> float:
         try:
-            async with httpx.AsyncClient(timeout=15) as http:
-                resp = await http.get(
-                    "https://api.lzt.market/me",
-                    headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"},
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            resp = await self._http.get("/me")
+            resp.raise_for_status()
+            data = resp.json()
             if data.get("balance") is not None:
-                return data["balance"]
+                return float(data["balance"])
             user = data.get("user")
             if isinstance(user, dict) and user.get("balance") is not None:
-                return user["balance"]
-            return 0
+                return float(user["balance"])
+            return 0.0
         except Exception as e:
             raise LolzError(f"Не удалось получить баланс: {_describe_api_error(e)}") from e
 
@@ -140,17 +184,6 @@ class LolzClient:
         body: dict = {"price": float(price)}
         if SECRET_WORD:
             body["secret_answer"] = SECRET_WORD
-
-        def _err_blob(e: BaseException) -> str:
-            parts = [str(e)]
-            for attr in ("response", "body", "payload", "data", "content", "message", "errors", "error", "args"):
-                val = getattr(e, attr, None)
-                if val is not None:
-                    try:
-                        parts.append(str(val))
-                    except Exception:
-                        pass
-            return " ".join(parts).lower()
 
         last_err = None
         for attempt in range(1, 11):
@@ -173,28 +206,33 @@ class LolzClient:
                 )
                 if any(x in combined for x in sold_markers) and "retry" not in combined:
                     raise LolzError(f"Лот уже недоступен: {_describe_api_error(e)}") from e
-                is_retry = "retry_request" in combined or "retry request" in combined
-                is_rate = (
-                    "429" in combined
-                    or "rate limit exceeded" in combined
-                    or "too many requests" in combined
-                    or isinstance(e, RateLimitError)
-                )
+                is_retry, is_rate = _is_retryable_api_error(e)
                 if is_retry or is_rate:
                     delay = 0.35 if is_retry else min(1.5 + attempt * 0.2, 8)
                     await asyncio.sleep(delay)
                     continue
                 raise LolzError(f"Покупка не удалась: {_describe_api_error(e)}") from e
             except Exception as e:
-                last_err = e
                 raise LolzError(f"Покупка не удалась: {_describe_api_error(e)}") from e
         raise LolzError(f"Покупка не удалась после 10 попыток: {_describe_api_error(last_err)}")
 
     async def get_item_login_data(self, item_id: int) -> dict:
-        try:
-            response = await self._market.items.get(item_id)
-        except (APIError, RateLimitError) as e:
-            raise LolzError(f"Не удалось получить данные лота: {_describe_api_error(e)}") from e
+        last_err = None
+        response = None
+        for attempt in range(1, 5):
+            try:
+                response = await self._market.items.get(item_id)
+                break
+            except (APIError, RateLimitError) as e:
+                last_err = e
+                is_retry, is_rate = _is_retryable_api_error(e)
+                if (is_retry or is_rate) and attempt < 4:
+                    await asyncio.sleep(0.5 if is_retry else attempt * 1.5)
+                    continue
+                raise LolzError(f"Не удалось получить данные лота: {_describe_api_error(e)}") from e
+        if response is None:
+            raise LolzError(f"Не удалось получить данные лота: {_describe_api_error(last_err)}")
+
         data = response.item.model_dump()
         extra = getattr(response.item, "model_extra", None)
         if extra:
@@ -206,31 +244,56 @@ class LolzClient:
                     data.setdefault(k, v)
         return data
 
+    async def get_bought_account(self, item_id: int) -> BoughtAccountData:
+        data = await self.get_item_login_data(item_id)
+        return self.parse_bought_account(item_id, data)
+
+    @classmethod
+    def parse_bought_account(cls, item_id: int, data: dict) -> BoughtAccountData:
+        hex_key, dc_id = cls.extract_hex_dc(data)
+        phone, country, country_code = cls.extract_phone_country(data)
+        cloud_password = None
+        for key in ("telegram_password", "cloud_password", "password_2fa", "tfa_password"):
+            val = data.get(key)
+            if val is not None and str(val).strip():
+                cloud_password = str(val).strip()
+                break
+        tg_uid = str(data.get("telegram_id") or data.get("telegramId") or "")
+        return BoughtAccountData(
+            item_id=item_id,
+            hex_key=hex_key,
+            dc_id=dc_id,
+            phone=phone,
+            country=country,
+            country_code=country_code,
+            cloud_password=cloud_password,
+            telegram_user_id=tg_uid,
+            raw=data,
+        )
+
     async def get_login_code(self, item_id: int) -> str | None:
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
-        async with httpx.AsyncClient(timeout=12) as http:
-            for endpoint in (f"/{item_id}/telegram-login-code", f"/{item_id}/login-code"):
-                try:
-                    resp = await http.get(f"https://api.lzt.market{endpoint}", headers=headers)
-                    if resp.status_code != 200:
-                        continue
-                    data = resp.json()
-                    if not isinstance(data, dict):
-                        continue
-                    for key in ("code", "login_code", "telegram_code"):
-                        if data.get(key):
-                            return str(data[key]).strip()
-                    codes = data.get("codes")
-                    if isinstance(codes, list) and codes:
-                        first = codes[0]
-                        if isinstance(first, dict):
-                            val = first.get("code") or first.get("value")
-                            if val:
-                                return str(val).strip()
-                        elif first:
-                            return str(first).strip()
-                except Exception as e:
-                    log.debug("Lolz API %s не сработал: %s", endpoint, e)
+        for endpoint in (f"/{item_id}/telegram-login-code", f"/{item_id}/login-code"):
+            try:
+                resp = await self._http.get(endpoint, timeout=12)
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if not isinstance(data, dict):
+                    continue
+                for key in ("code", "login_code", "telegram_code"):
+                    if data.get(key):
+                        return str(data[key]).strip()
+                codes = data.get("codes")
+                if isinstance(codes, list) and codes:
+                    first = codes[0]
+                    if isinstance(first, dict):
+                        val = first.get("code") or first.get("value")
+                        if val:
+                            return str(val).strip()
+                    elif first:
+                        return str(first).strip()
+            except Exception as e:
+                log.debug("Lolz API %s не сработал: %s", endpoint, e)
         return None
 
     async def edit_item_price(self, item_id: int, price: float):
@@ -248,15 +311,13 @@ class LolzClient:
         raise LolzError(f"Не удалось изменить цену: {_describe_api_error(last_err)}")
 
     async def get_sell_item_state(self, sell_item_id: int) -> tuple[str, float | None]:
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
         try:
-            async with httpx.AsyncClient(timeout=15) as http:
-                resp = await http.get(f"https://api.lzt.market/{sell_item_id}", headers=headers)
-                if resp.status_code == 404:
-                    return "deleted", None
-                if resp.status_code != 200:
-                    return "unknown", None
-                data = resp.json()
+            resp = await self._http.get(f"/{sell_item_id}")
+            if resp.status_code == 404:
+                return "deleted", None
+            if resp.status_code != 200:
+                return "unknown", None
+            data = resp.json()
         except Exception as e:
             log.debug("Ошибка проверки лота #%s: %s", sell_item_id, e)
             return "unknown", None
@@ -309,19 +370,25 @@ class LolzClient:
                 if b.isdigit():
                     dc_from_lp = int(b)
         dc_id = None
-        for key in ("telegram_dc_id", "telegramDcId", "dc_id", "dcId", "password"):
+        for key in ("telegram_dc_id", "telegramDcId", "dc_id", "dcId"):
             val = data.get(key)
             if val is None or val == "":
                 continue
             try:
-                dc_id = int(val)
-                if dc_id in (1, 2, 3, 4, 5):
+                candidate = int(val)
+                if candidate in (1, 2, 3, 4, 5):
+                    dc_id = candidate
                     break
-                dc_id = None
             except (TypeError, ValueError):
                 continue
-        if dc_id is None and dc_from_lp is not None:
+        if dc_id is None and dc_from_lp is not None and dc_from_lp in (1, 2, 3, 4, 5):
             dc_id = dc_from_lp
+        if dc_id is None:
+            pw_val = data.get("password")
+            if pw_val is not None and str(pw_val).strip().isdigit():
+                candidate = int(str(pw_val).strip())
+                if candidate in (1, 2, 3, 4, 5):
+                    dc_id = candidate
         return hex_key, dc_id
 
     @staticmethod
@@ -393,14 +460,23 @@ class LolzClient:
             "password": str(dc_id),
             "login_password": f"{hex_key}:{dc_id}",
         }
-        try:
-            result = await self._market.general.request(
-                "POST", "/item/fast-sell", StatusResponse, json=payload,
-            )
-            data = result.model_dump()
-            extra = getattr(result, "model_extra", None)
-            if extra:
-                data.update(extra)
-            return data
-        except (APIError, RateLimitError) as e:
-            raise LolzError(f"Не удалось выставить на продажу: {_describe_api_error(e)}") from e
+        last_err = None
+        for attempt in range(1, 5):
+            try:
+                result = await self._market.general.request(
+                    "POST", "/item/fast-sell", StatusResponse, json=payload,
+                )
+                data = result.model_dump()
+                extra = getattr(result, "model_extra", None)
+                if extra:
+                    data.update(extra)
+                return data
+            except (APIError, RateLimitError) as e:
+                last_err = e
+                is_retry, is_rate = _is_retryable_api_error(e)
+                if (is_retry or is_rate) and attempt < 4:
+                    delay = 0.5 if is_retry else min(2.0 * attempt, 10.0)
+                    await asyncio.sleep(delay)
+                    continue
+                raise LolzError(f"Не удалось выставить на продажу: {_describe_api_error(e)}") from e
+        raise LolzError(f"Не удалось выставить на продажу: {_describe_api_error(last_err)}")

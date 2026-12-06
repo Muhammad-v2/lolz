@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -14,6 +15,30 @@ def _int_env(name: str, default: int = 0) -> int:
         return default
 
 
+def parse_tg_proxy(proxy_url: str | None = None) -> dict | None:
+    """Разбирает URL прокси (socks5://user:pass@host:port) в формат Telethon."""
+    raw = (proxy_url if proxy_url is not None else os.getenv("TG_PROXY", "")).strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        return None
+    scheme = (parsed.scheme or "socks5").lower()
+    if scheme not in ("socks5", "socks4", "http"):
+        scheme = "socks5"
+    proxy: dict = {
+        "proxy_type": scheme,
+        "addr": parsed.hostname,
+        "port": parsed.port,
+        "rdns": True,
+    }
+    if parsed.username:
+        proxy["username"] = parsed.username
+    if parsed.password:
+        proxy["password"] = parsed.password
+    return proxy
+
+
 LOLZ_TOKEN = os.getenv("LOLZ_TOKEN", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = _int_env("ADMIN_ID", 0)
@@ -23,6 +48,7 @@ API_HASH = os.getenv("API_HASH", "").strip()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SECRET_WORD = os.getenv("SECRET_WORD", "Зенит").strip()
+TG_PROXY = parse_tg_proxy()
 
 # Параметры устройства для Telethon (помогают получать код в 777000 вместо SMS)
 TG_DEVICE_MODEL = os.getenv("TG_DEVICE_MODEL", "Desktop").strip()

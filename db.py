@@ -85,7 +85,10 @@ async def get_setting(key: str) -> str:
 async def get_settings() -> dict:
     async with _pool.acquire() as con:
         rows = await con.fetch("SELECT key, value FROM settings")
-        return {r["key"]: r["value"] for r in rows}
+        merged = {k: str(v) for k, v in DEFAULTS.items()}
+        for r in rows:
+            merged[r["key"]] = r["value"]
+        return merged
 
 
 async def set_setting(key: str, value):
@@ -174,13 +177,49 @@ async def set_enabled(enabled: bool):
     await set_setting("worker_enabled", "1" if enabled else "0")
 
 
-async def add_purchase(item_id: int, price: float, phone: str, country: str, country_code: str):
+async def get_known_item_ids(item_ids: list[int]) -> set[int]:
+    if not item_ids:
+        return set()
+    async with _pool.acquire() as con:
+        rows = await con.fetch(
+            "SELECT item_id FROM purchases WHERE item_id = ANY($1::bigint[])",
+            item_ids,
+        )
+        return {int(r["item_id"]) for r in rows}
+
+
+async def add_purchase(
+    item_id: int,
+    price: float,
+    phone: str = "",
+    country: str = "—",
+    country_code: str = "",
+):
     async with _pool.acquire() as con:
         await con.execute("""
             INSERT INTO purchases (item_id, price, phone, country, country_code, status)
             VALUES ($1, $2, $3, $4, $5, 'bought')
             ON CONFLICT (item_id) DO NOTHING
         """, item_id, price, phone, country, country_code)
+
+
+async def update_purchase_info(
+    item_id: int,
+    phone: str,
+    country: str,
+    country_code: str,
+    telegram_user_id: str | None = None,
+):
+    async with _pool.acquire() as con:
+        await con.execute("""
+            UPDATE purchases
+            SET phone=$2,
+                country=$3,
+                country_code=$4,
+                telegram_user_id=COALESCE($5, telegram_user_id),
+                updated_at=now()
+            WHERE item_id=$1
+        """, item_id, phone, country, country_code, telegram_user_id)
 
 
 async def update_purchase_status(item_id: int, status: str, error: str | None = None):
@@ -355,4 +394,3 @@ async def list_problem_purchases(limit: int = 50):
             "AND status NOT IN ('listed', 'sold', 'deleted') "
             "ORDER BY updated_at DESC LIMIT $1", limit
         )
-# --- КОНЕЦ ФАЙЛА db.py ---

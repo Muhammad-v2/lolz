@@ -38,6 +38,13 @@ def _get_lolz_client() -> LolzClient:
     return _lolz_client
 
 
+async def close_lolz_client():
+    global _lolz_client
+    if _lolz_client is not None:
+        await _lolz_client.close()
+        _lolz_client = None
+
+
 MAIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Статус"), KeyboardButton(text="🛒 Очередь покупок")],
@@ -55,7 +62,7 @@ MAIN_MENU = ReplyKeyboardMarkup(
 FILTERS_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🚫 Спам-блок"), KeyboardButton(text="🔒 Пароль")],
-        [KeyboardButton(text="⏳ Возраст сессии")],
+        [KeyboardButton(text="⏳ Возраст сессии"), KeyboardButton(text="🛡 Проверка SpamBot")],
         [KeyboardButton(text="⬅️ Назад в меню")],
     ],
     resize_keyboard=True,
@@ -226,6 +233,10 @@ async def set_buy_price(message: Message, state: FSMContext):
     if len(parts) != 2 or not all(p.replace(".", "", 1).isdigit() for p in parts):
         await message.answer("Напиши два числа через пробел, например: 5 7")
         return
+    pmin, pmax = float(parts[0]), float(parts[1])
+    if pmin > pmax:
+        await message.answer("Минимальная цена не может быть больше максимальной.")
+        return
     await db.set_setting("buy_min_price", parts[0])
     await db.set_setting("buy_max_price", parts[1])
     await state.clear()
@@ -273,15 +284,15 @@ async def ask_interval(message: Message, state: FSMContext):
     current = await db.get_setting("search_interval_sec")
     await state.set_state(Form.interval)
     await message.answer(
-        f"Текущий интервал: {current} сек\nНапиши новое число секунд.",
+        f"Текущий интервал: {current} сек\nНапиши новое число секунд (минимум 3).",
         reply_markup=CANCEL_KB,
     )
 
 
 @dp.message(StateFilter(Form.interval))
 async def set_interval(message: Message, state: FSMContext):
-    if not message.text.isdigit():
-        await message.answer("Нужно число секунд, например 60.")
+    if not message.text.isdigit() or int(message.text) < 3:
+        await message.answer("Нужно целое число секунд не меньше 3, например 60.")
         return
     await db.set_setting("search_interval_sec", message.text)
     await state.clear()
@@ -295,16 +306,30 @@ YES_NO_LABEL = {"yes": "да", "no": "нет", "nomatter": "неважно"}
 @dp.message(F.text == "🎛 Фильтры поиска")
 async def open_filters(message: Message, state: FSMContext):
     await state.clear()
-    spam = await db.get_setting("filter_spam")
-    password = await db.get_setting("filter_password")
-    sess_v = await db.get_setting("session_age_value")
-    sess_p = await db.get_setting("session_age_period")
+    s = await db.get_settings()
+    spam = s["filter_spam"]
+    password = s["filter_password"]
+    sess_v = s["session_age_value"]
+    sess_p = s["session_age_period"]
+    spambot_on = s.get("check_spam_block", "0") == "1"
     await message.answer(
         "Текущие фильтры поиска (при покупке):\n"
         f"🚫 Спам-блок: {YES_NO_LABEL.get(spam, spam)}\n"
         f"🔒 Пароль: {YES_NO_LABEL.get(password, password)}\n"
-        f"⏳ Возраст сессии: больше {sess_v} {sess_p}\n\n"
+        f"⏳ Возраст сессии: больше {sess_v} {sess_p}\n"
+        f"🛡 Проверка через @SpamBot: {'включена' if spambot_on else 'выключена'}\n\n"
         "Выбери, что изменить:",
+        reply_markup=FILTERS_MENU,
+    )
+
+
+@dp.message(F.text == "🛡 Проверка SpamBot")
+async def toggle_spambot_check(message: Message):
+    cur = (await db.get_setting("check_spam_block")) == "1"
+    new_val = "0" if cur else "1"
+    await db.set_setting("check_spam_block", new_val)
+    await message.answer(
+        f"Проверка через @SpamBot: {'включена ✅' if new_val == '1' else 'выключена ⏸'}",
         reply_markup=FILTERS_MENU,
     )
 
@@ -494,16 +519,17 @@ async def retry_listing(callback: CallbackQuery):
         await callback.answer("Нет сохранённых HEX/DC для повтора", show_alert=True)
         return
 
-    sell_price = float(await db.get_setting("sell_price"))
-    title_tpl = await db.get_setting("title_template")
+    s = await db.get_settings()
+    sell_price = float(s["sell_price"])
+    title_tpl = s["title_template"]
     clean_code = (p["country_code"] or "?").lstrip("+")
     try:
         title = title_tpl.format(code=clean_code, country=p["country"] or "—")
     except Exception:
         title = f"+{clean_code} {p['country'] or '—'} | Чистый | Не трогал"
 
-    after_purchase_note = await db.get_setting("sell_description")
-    buyer_note = await db.get_setting("sell_buyer_note")
+    after_purchase_note = s["sell_description"]
+    buyer_note = s["sell_buyer_note"]
     information = f"{after_purchase_note}\n{buyer_note}".strip()
 
     try:
